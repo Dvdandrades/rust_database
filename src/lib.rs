@@ -34,7 +34,7 @@ pub mod model;
 /// use [`DbStore`] instead.
 pub mod storage;
 
-pub use engine::db::{DbStore, Scan};
+pub use engine::db::{DbStore, Options, Scan, SyncPolicy};
 pub use engine::metrics::MetricsSnapshot;
 pub use error::{DbError, Result};
 pub use model::record::{BatchOp, Record, WriteBatch};

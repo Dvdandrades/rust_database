@@ -9,6 +9,7 @@ members = [
 ]
 
 [dependencies]
+crc32fast = "1.5.5"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 wincode = { version = "0.6.3", features = ["derive"]}

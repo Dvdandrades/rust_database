@@ -6,6 +6,7 @@
 //! metrics counters) is an implementation detail reachable only through
 //! `DbStore`.
 
+use std::fs::File;
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::Mutex;
@@ -15,7 +16,52 @@ use crate::engine::metrics::{Metrics, MetricsSnapshot};
 use crate::error::{DbError, Result};
 use crate::model::record::{BatchOp, Record, RecordType, WriteBatch};
 use crate::storage::index::{IndexUpdate, KeyDirEntry, KeyIndex};
-use crate::storage::log::LogManager;
+pub use crate::storage::log::SyncPolicy;
+use crate::storage::log::{
+    LogManager, RecordLocation, ScannedRecord, SegmentReader, encode_batch, encode_record,
+    read_record_at,
+};
+
+/// Default size at which the active log segment is sealed and a new one started.
+const DEFAULT_MAX_SEGMENT_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Tuning knobs for [`DbStore::open_with_options`].
+///
+/// ```
+/// use std::time::Duration;
+/// use rust_database::{DbStore, Options, SyncPolicy};
+/// # let dir = tempfile::tempdir()?;
+///
+/// // Trade a bounded window of durability for much cheaper writes.
+/// let db = DbStore::open_with_options(
+///     dir.path(),
+///     Options {
+///         sync_policy: SyncPolicy::Interval(Duration::from_millis(50)),
+///         ..Options::default()
+///     },
+/// )?;
+/// db.put(b"k".to_vec(), b"v".to_vec())?;
+/// db.sync()?; // force everything to disk right now
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// When writes are forced to stable storage. Defaults to
+    /// [`SyncPolicy::Always`]: every write is synced before it returns.
+    pub sync_policy: SyncPolicy,
+    /// Size at which the active segment is sealed and a new one started.
+    /// Defaults to 256 MiB.
+    pub max_segment_size: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            sync_policy: SyncPolicy::Always,
+            max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
+        }
+    }
+}
 
 /// An embedded, persistent, thread-sage key-value store.
 ///
@@ -45,10 +91,13 @@ use crate::storage::log::LogManager;
 ///
 /// # Guarantees
 ///
-/// * **Durability.** [`put`](Self::put), [`delete`](Self::delete) and
-///   [`write_batch`](Self::write_batch) flush with `fsync` before returning, so
-///   an `Ok` means the operation has been handed to stable storage. There is no
-///   separate "flush" or "close" step: dropping the store loses nothing.
+/// * **Durability.** With the default [`SyncPolicy::Always`],
+///   [`put`](Self::put), [`delete`](Self::delete) and
+///   [`write_batch`](Self::write_batch) flush with `fdatasync` before returning,
+///   so an `Ok` means the operation has been handed to stable storage. There is
+///   no separate "flush" or "close" step: dropping the store loses nothing. The
+///   relaxed policies in [`Options`] trade that guarantee for speed;
+///   [`sync`](Self::sync) forces everything to disk on demand.
 /// * **Crash safety.** Every record is framed with its length and a CRC-32. After
 ///   a crash, [`open`](Self::open) discards a torn write at the end of the newest
 ///   segment and keeps everything before it.
@@ -66,8 +115,9 @@ use crate::storage::log::LogManager;
 ///   accordingly.
 /// * **Overwrites and deletes leave dead space.** Old versions stay in the log
 ///   until you call [`compact`](Self::compact); nothing compacts automatically.
-/// * **Segments rotate at 256 MiB.** The directory holds one `NNNNNNNNNN.log`
-///   file per segment.
+/// * **Segments rotate at 256 MiB** by default (see [`Options`]). The directory
+///   holds one `NNNNNNNNNN.log` file per segment, and every segment is kept open
+///   for reading, so the process holds one file descriptor per segment.
 /// * **One process per directory.** The directory is not protected by a lock
 ///   file. Opening the same directory twice (from two `DbStore's` or two
 ///   processes) at the same time is not supported and will corrupt the log.
@@ -98,15 +148,15 @@ use crate::storage::log::LogManager;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
-/// Operations that touch the log file (`put`, `get`, `delete`, `write_batch`,
-/// `compact` and the reads performed while iterating a [`Scan`]) are serialized
-/// by a single internal mutex, so they run one at a time, reads included. This
-/// keeps the design simple and consistent, but it means throughput does not grow
-/// with the number of threads. [`keys_with_prefix`](Self::keys_with_prefix) and the
-/// moment a scan is created only consult the in-memory index and do not wait for
-/// that mutex.
+/// **Writes are serialized, reads are not.** `put`, `delete`, `write_batch` and
+/// `compact` take a single internal writer mutex, so they run one at a time.
+/// `get`, scans and [`keys_with_prefix`](Self::keys_with_prefix) never take it:
+/// they look the key up in the in-memory index and fetch the value with a
+/// positioned read on a shared file handle, so any number of readers run in
+/// parallel with each other and with a writer (or with a running compaction).
 pub struct DbStore {
     log: Mutex<LogManager>,
+    segments: SegmentReader,
     index: KeyIndex,
     metrics: Metrics,
     generation: AtomicU64,
@@ -126,7 +176,7 @@ impl DbStore {
     /// small). Within each segment, replay stops at the first frame that is
     /// truncated, fails its checksum or cannot be decoded, and everything after it
     /// in that segment is ignored. When the damage is in the newest segment (the
-    /// usual result of a crash in the middel of a write) a fresh segment is started,
+    /// usual result of a crash in the middle of a write) a fresh segment is started,
     /// so new writes never land after garbage. A batch that was only partially
     /// written is discarded as a whole.
     ///
@@ -159,22 +209,33 @@ impl DbStore {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path_ref = path.as_ref().to_path_buf();
-        std::fs::create_dir_all(&path_ref)?;
+        Self::open_with_options(path, Options::default())
+    }
 
-        let max_file_size = 256 * 1024 * 1024;
-        let mut log = LogManager::open(&path_ref, max_file_size)?;
+    /// Like [`open`](Self::open), with explicit [`Options`] (sync policy and
+    /// segment size).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rust_database::{DbStore, Options, SyncPolicy};
+    /// # let dir = tempfile::tempdir()?;
+    /// let db = DbStore::open_with_options(
+    ///     dir.path(),
+    ///     Options { sync_policy: SyncPolicy::Never, ..Options::default() },
+    /// )?;
+    /// db.put(b"k".to_vec(), b"v".to_vec())?;
+    /// db.sync()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_with_options<P: AsRef<Path>>(path: P, options: Options) -> Result<Self> {
+        let mut log = LogManager::open(path, options.max_segment_size, options.sync_policy)?;
         let index = KeyIndex::new();
 
-        let records = log.recover()?;
-        for (file_id, pos, record) in records {
-            let serialized = record.serialize()?;
-            let size = (8 + serialized.len()) as u32;
-            let rec_type = RecordType::try_from(record.recid)?;
-
-            match rec_type {
+        for ScannedRecord { location, record } in log.recover()? {
+            match RecordType::try_from(record.recid)? {
                 RecordType::Put => {
-                    index.insert(record.key, file_id, pos, size);
+                    index.insert(record.key, location.file_id, location.offset, location.size);
                 }
                 RecordType::Delete => {
                     index.remove(&record.key);
@@ -191,11 +252,25 @@ impl DbStore {
         metrics.set_disk_size(log.total_size());
 
         Ok(Self {
+            segments: log.reader(),
             log: Mutex::new(log),
             index,
             metrics,
             generation: AtomicU64::new(0),
         })
+    }
+
+    /// Forces everything written so far to stable storage.
+    ///
+    /// With the default [`SyncPolicy::Always`] every write is already synced and
+    /// this is a cheap no-op. With a relaxed policy it is how you create a
+    /// durability point. A clean drop of the store does the same.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Io`] or [`DbError::PermissionDenied`] if the sync fails.
+    pub fn sync(&self) -> Result<()> {
+        self.log.lock().unwrap().sync()
     }
 
     /// Stores `value` under `key`, replacing any previous value.
@@ -229,13 +304,13 @@ impl DbStore {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        let record = Record::new_put(key.clone(), value);
-        let serialized = record.serialize()?;
-        let size = (8 + serialized.len()) as u32;
+        let record = Record::new_put(key, value);
+        let frame = encode_record(&record)?;
 
         let mut log = self.log.lock().unwrap();
-        let (file_id, pos) = log.append(&record)?;
-        self.index.insert(key, file_id, pos, size);
+        let loc = log.append(&frame)?;
+        self.index
+            .insert(record.key, loc.file_id, loc.offset, loc.size);
         self.metrics.set_disk_size(log.total_size());
         drop(log);
         self.metrics.record_put();
@@ -244,8 +319,9 @@ impl DbStore {
 
     /// Returns the current value stored under `key`.
     ///
-    /// Each call reads the record from disk and verifies its checksum; there is no
-    /// value cache. The call counts towards the `reads`, `get_hits` and `get_misses`
+    /// Each call performs one positioned read of the record and verifies its
+    /// checksum; there is no value cache. Calls never wait for writers or for each
+    /// other. The call counts towards the `reads`, `get_hits` and `get_misses`
     /// metrics.
     ///
     /// # Errors
@@ -277,13 +353,7 @@ impl DbStore {
     pub fn get(&self, key: &[u8]) -> Result<Vec<u8>> {
         self.metrics.record_read();
 
-        let result = {
-            let log = self.log.lock().unwrap();
-            match self.index.get(key) {
-                Some(entry) => Self::value_at(&log, entry),
-                None => Err(DbError::KeyNotFound),
-            }
-        };
+        let result = self.read_current(key);
 
         match &result {
             Ok(_) => self.metrics.record_get_hit(),
@@ -293,8 +363,35 @@ impl DbStore {
         result
     }
 
-    fn value_at(log: &LogManager, entry: KeyDirEntry) -> Result<Vec<u8>> {
-        let record = log.read_at(entry.file_id, entry.offset)?;
+    /// Resolves `key` against the *current* index and reads its value, without
+    /// touching the writer mutex.
+    ///
+    /// If compaction removed the segment between the index lookup and the handle
+    /// lookup, the index has already been repointed to the copies (it is swapped
+    /// before the old segments are unregistered), so looking the key up again
+    /// finds the new location. Seeing the same missing segment twice in a row
+    /// means the index references a segment that does not exist.
+    fn read_current(&self, key: &[u8]) -> Result<Vec<u8>> {
+        let mut missing_segment = None;
+        loop {
+            let Some(entry) = self.index.get(key) else {
+                return Err(DbError::KeyNotFound);
+            };
+            match self.segments.handle(entry.file_id) {
+                Some(file) => return Self::value_at(&file, entry),
+                None if missing_segment == Some(entry.file_id) => {
+                    return Err(DbError::Corruption(format!(
+                        "Log segment not found: {}",
+                        entry.file_id
+                    )));
+                }
+                None => missing_segment = Some(entry.file_id),
+            }
+        }
+    }
+
+    fn value_at(file: &File, entry: KeyDirEntry) -> Result<Vec<u8>> {
+        let record = read_record_at(file, entry.offset, entry.size)?;
 
         let rec_type = RecordType::try_from(record.recid)?;
 
@@ -308,14 +405,12 @@ impl DbStore {
     }
 
     fn read_scanned(&self, key: &[u8], entry: KeyDirEntry, generation: u64) -> Result<Vec<u8>> {
-        let log = self.log.lock().unwrap();
-        if self.generation.load(Ordering::Acquire) == generation {
-            return Self::value_at(&log, entry);
+        if self.generation.load(Ordering::Acquire) == generation
+            && let Some(file) = self.segments.handle(entry.file_id)
+        {
+            return Self::value_at(&file, entry);
         }
-        match self.index.get(key) {
-            Some(current) => Self::value_at(&log, current),
-            None => Err(DbError::KeyNotFound),
-        }
+        self.read_current(key)
     }
 
     /// Iterates over every entry whose key starts with `prefix`, in ascending key
@@ -511,14 +606,16 @@ impl DbStore {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn delete(&self, key: Vec<u8>) -> Result<()> {
+        let record = Record::new_delete(key);
+        let frame = encode_record(&record)?;
+
         let mut log = self.log.lock().unwrap();
-        if self.index.get(&key).is_none() {
+        if self.index.get(&record.key).is_none() {
             return Err(DbError::KeyNotFound);
         }
 
-        let record = Record::new_delete(key.clone());
-        log.append(&record)?;
-        self.index.remove(&key);
+        log.append(&frame)?;
+        self.index.remove(&record.key);
         self.metrics.set_disk_size(log.total_size());
         drop(log);
 
@@ -598,8 +695,11 @@ impl DbStore {
             }
         }
 
+        let encoded = encode_batch(&records)?;
+        drop(records);
+
         let mut log = self.log.lock().unwrap();
-        let locations = log.append_batch(&records)?;
+        let locations = log.append_batch(&encoded)?;
         self.metrics.set_disk_size(log.total_size());
 
         let updates = targets
@@ -637,10 +737,13 @@ impl DbStore {
     ///
     /// # Cost
     ///
-    /// Compaction holds the log mutex for its whole duration, so **every other
-    /// operation that touches the log (including `get`) waits for it to finish**.
-    /// The work is proportional to the amount of *live* data, not to the log size.
-    /// Schedule it for quiet moments, or run it from a dedicated maintenance thread.
+    /// Compaction holds the writer mutex for its whole duration, so **writes
+    /// (`put`, `delete`, `write_batch`) and other compactions wait for it to
+    /// finish**. Reads (`get`, scans) are not blocked: they are served from the old
+    /// segments until the index is switched to the copies, and from the copies
+    /// afterwards. The work is proportional to the amount of *live* data, not to
+    /// the log size. Schedule it for quiet moments, or run it from a dedicated
+    /// maintenance thread.
     ///
     /// # Crash safety
     ///
@@ -688,9 +791,13 @@ impl DbStore {
         let mut log = self.log.lock().unwrap();
 
         let snapshot = self.index.get_all();
-        let live: Vec<(u32, u64)> = snapshot
+        let live: Vec<RecordLocation> = snapshot
             .iter()
-            .map(|(_, entry)| (entry.file_id, entry.offset))
+            .map(|(_, entry)| RecordLocation {
+                file_id: entry.file_id,
+                offset: entry.offset,
+                size: entry.size,
+            })
             .collect();
 
         let (locations, obsolete) = log.rewrite_live(&live)?;
@@ -715,6 +822,16 @@ impl DbStore {
 
         self.metrics.record_compaction();
         removed
+    }
+}
+
+impl Drop for DbStore {
+    /// Makes anything a relaxed [`SyncPolicy`] left unsynced durable. Free under
+    /// [`SyncPolicy::Always`].
+    fn drop(&mut self) {
+        if let Ok(log) = self.log.get_mut() {
+            let _ = log.sync();
+        }
     }
 }
 
@@ -1504,6 +1621,209 @@ mod tests {
             "leftovers are collected"
         );
         assert_eq!(db.get(b"a")?, b"2".to_vec());
+        Ok(())
+    }
+
+    #[test]
+    fn test_reads_do_not_wait_for_the_writer_mutex() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(DbStore::open(dir.path())?);
+        db.put(b"a1".to_vec(), b"one".to_vec())?;
+        db.put(b"a2".to_vec(), b"two".to_vec())?;
+
+        let writer_lock = db.log.lock().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let reader = {
+            let db = Arc::clone(&db);
+            thread::spawn(move || {
+                let hit = db.get(b"a1").unwrap();
+                let miss = matches!(db.get(b"nope"), Err(DbError::KeyNotFound));
+                let scanned = db
+                    .scan_prefix("a")
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap()
+                    .len();
+                let keys = db.keys_with_prefix("a").len();
+                tx.send((hit, miss, scanned, keys)).unwrap();
+            })
+        };
+
+        let (hit, miss, scanned, keys) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("get/scan must not wait for the writer mutex");
+        assert_eq!(hit, b"one".to_vec());
+        assert!(miss);
+        assert_eq!((scanned, keys), (2, 2));
+
+        drop(writer_lock);
+        reader.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn test_reads_stay_correct_while_writing_and_compacting() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+
+        const KEYS: usize = 40;
+        let dir = tempdir().unwrap();
+        let db = Arc::new(DbStore::open_with_options(
+            dir.path(),
+            Options {
+                sync_policy: SyncPolicy::Never,
+                max_segment_size: 4096,
+            },
+        )?);
+        let key = |i: usize| format!("key{i:03}").into_bytes();
+        let value = |i: usize, round: usize| format!("value-{i}-{round}").into_bytes();
+        for i in 0..KEYS {
+            db.put(key(i), value(i, 0))?;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (db, stop) = (Arc::clone(&db), Arc::clone(&stop));
+                thread::spawn(move || {
+                    let mut reads = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for i in 0..KEYS {
+                            let v = db
+                                .get(format!("key{i:03}").as_bytes())
+                                .expect("a live key must stay readable during compaction");
+                            assert!(v.starts_with(format!("value-{i}-").as_bytes()));
+                            reads += 1;
+                        }
+                        let scanned = db.scan_prefix("key").collect::<Result<Vec<_>>>().unwrap();
+                        assert_eq!(scanned.len(), KEYS);
+                    }
+                    reads
+                })
+            })
+            .collect();
+
+        for round in 1..=40 {
+            for i in 0..KEYS {
+                db.put(key(i), value(i, round))?;
+            }
+            db.compact()?;
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+
+        for i in 0..KEYS {
+            assert_eq!(db.get(&key(i))?, value(i, 40));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_reads_across_many_segments_and_after_reopen() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let options = Options {
+            max_segment_size: 1024,
+            ..Options::default()
+        };
+        let value = |i: u32| vec![i as u8; 100];
+
+        {
+            let db = DbStore::open_with_options(dir.path(), options.clone())?;
+            for i in 0..30u32 {
+                db.put(format!("k{i:02}").into_bytes(), value(i))?;
+            }
+            let mut batch = WriteBatch::new();
+            for i in 30..60u32 {
+                batch.put(format!("k{i:02}"), value(i));
+            }
+            db.write_batch(batch)?;
+
+            assert!(std::fs::read_dir(dir.path()).unwrap().count() > 3);
+            for i in 0..60u32 {
+                assert_eq!(db.get(format!("k{i:02}").as_bytes())?, value(i));
+            }
+            db.compact()?;
+            for i in 0..60u32 {
+                assert_eq!(db.get(format!("k{i:02}").as_bytes())?, value(i));
+            }
+        }
+
+        let db = DbStore::open_with_options(dir.path(), options)?;
+        for i in 0..60u32 {
+            assert_eq!(db.get(format!("k{i:02}").as_bytes())?, value(i));
+        }
+        assert_eq!(db.metrics().live_keys, 60);
+        assert_eq!(db.metrics().disk_size_bytes, dir_size(dir.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_pointing_to_a_missing_segment_is_reported_not_retried_forever() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db = DbStore::open(dir.path())?;
+        db.put(b"k".to_vec(), b"v".to_vec())?;
+
+        db.segments.forget(0);
+
+        assert!(matches!(db.get(b"k"), Err(DbError::Corruption(_))));
+        assert!(matches!(
+            db.scan_prefix("k").next().unwrap(),
+            Err(DbError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_detects_a_damaged_value_on_read() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db = DbStore::open(dir.path())?;
+        db.put(b"k".to_vec(), b"some_value".to_vec())?;
+
+        let segment = active_segment(dir.path());
+        let mut bytes = std::fs::read(&segment).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(&segment, bytes).unwrap();
+
+        assert!(matches!(db.get(b"k"), Err(DbError::Corruption(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn test_relaxed_sync_policies_keep_data_and_sync_on_demand() -> Result<()> {
+        use std::time::Duration;
+
+        for policy in [
+            SyncPolicy::Never,
+            SyncPolicy::Interval(Duration::from_secs(3600)),
+            SyncPolicy::Interval(Duration::ZERO),
+        ] {
+            let dir = tempdir().unwrap();
+            let options = Options {
+                sync_policy: policy,
+                ..Options::default()
+            };
+            {
+                let db = DbStore::open_with_options(dir.path(), options.clone())?;
+                db.put(b"a".to_vec(), b"1".to_vec())?;
+                let mut batch = WriteBatch::new();
+                batch.put("b", "2").delete("a");
+                db.write_batch(batch)?;
+                db.sync()?;
+                db.put(b"c".to_vec(), b"3".to_vec())?;
+            }
+
+            let db = DbStore::open_with_options(dir.path(), options)?;
+            assert!(
+                matches!(db.get(b"a"), Err(DbError::KeyNotFound)),
+                "{policy:?}"
+            );
+            assert_eq!(db.get(b"b")?, b"2".to_vec());
+            assert_eq!(db.get(b"c")?, b"3".to_vec());
+        }
         Ok(())
     }
 }
